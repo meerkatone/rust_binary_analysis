@@ -75,8 +75,9 @@ A Binary Ninja plugin written in Rust that performs comprehensive security-focus
 
 Every regular file at the top level of the directory is analysed, except
 hidden files (names starting with `.`, such as `.DS_Store`) and the results
-files this plugin writes, so re-running on the same directory does not ingest the previous
-output. Files are analysed in sorted name order, so report rows are stable
+files this plugin writes. The scanner resolves each existing report path once
+and uses the resolved paths to skip symbolic links to those reports. Files
+are analysed in sorted name order, so report rows are stable
 across runs. Each binary's view is closed after analysis, so memory use does
 not grow with the number of files.
 

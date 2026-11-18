@@ -327,20 +327,6 @@ fn average_complexity(complexities: &[u32]) -> f64 {
         / complexities.len() as f64
 }
 
-/// Skip the results file (written into the scanned directory) and hidden
-/// files such as .DS_Store, which Binary Ninja would otherwise open as raw views.
-fn is_excluded_input(path: &Path, output_file: &Path) -> bool {
-    let hidden = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| name.starts_with('.'));
-    let is_output = match (fs::canonicalize(path), fs::canonicalize(output_file)) {
-        (Ok(input), Ok(output)) => input == output,
-        _ => path == output_file,
-    };
-    hidden || is_output
-}
-
 /// Add a partial-run suffix so cancelled or failed scans keep the complete report.
 fn partial_output_path(path: &Path, suffix: &str) -> PathBuf {
     let stem = path
@@ -357,18 +343,34 @@ fn partial_output_path(path: &Path, suffix: &str) -> PathBuf {
 /// Files to analyse, in sorted order so report rows are stable across runs.
 /// All reports this plugin writes into the directory are left out.
 fn collect_inputs(directory: &Path, output_file: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let partial_output = partial_output_path(output_file, "cancelled");
-    let incomplete_output = partial_output_path(output_file, "incomplete");
+    let reports = [
+        output_file.to_path_buf(),
+        partial_output_path(output_file, "cancelled"),
+        partial_output_path(output_file, "incomplete"),
+    ];
+    let resolved_reports = reports.each_ref().map(|path| fs::canonicalize(path).ok());
+    let has_existing_report = resolved_reports.iter().any(Option::is_some);
     let mut paths = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        if path.is_file()
-            && !is_excluded_input(&path, output_file)
-            && !is_excluded_input(&path, &partial_output)
-            && !is_excluded_input(&path, &incomplete_output)
-        {
-            paths.push(path);
+        let hidden = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with('.'));
+        if hidden || reports.contains(&path) || !path.is_file() {
+            continue;
         }
+        if has_existing_report
+            && fs::canonicalize(&path).ok().is_some_and(|path| {
+                resolved_reports
+                    .iter()
+                    .flatten()
+                    .any(|report| report == &path)
+            })
+        {
+            continue;
+        }
+        paths.push(path);
     }
     paths.sort();
     Ok(paths)
@@ -665,25 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn directory_scan_excludes_its_output_and_hidden_files() {
-        let directory = std::env::temp_dir().join(format!(
-            "rust_binary_analysis_{}_exclusions",
-            std::process::id()
-        ));
-        fs::create_dir_all(&directory).unwrap();
-        let output = directory.join("binary_analysis_results.parquet");
-        let binary = directory.join("sample.bin");
-        let hidden = directory.join(".DS_Store");
-        for path in [&output, &binary, &hidden] {
-            fs::write(path, b"x").unwrap();
-        }
-        assert!(is_excluded_input(&output, &output));
-        assert!(is_excluded_input(&hidden, &output));
-        assert!(!is_excluded_input(&binary, &output));
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
     fn inputs_are_sorted_and_skip_all_reports() {
         let directory = std::env::temp_dir().join(format!(
             "rust_binary_analysis_{}_inputs",
@@ -705,10 +688,20 @@ mod tests {
         }
         fs::write(&output, b"x").unwrap();
         fs::write(&partial, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            // Also cover relative report aliases and symlinks to real inputs.
+            std::os::unix::fs::symlink(partial.file_name().unwrap(), directory.join("report-link"))
+                .unwrap();
+            std::os::unix::fs::symlink("mid.so", directory.join("sample-link")).unwrap();
+        }
         fs::write(partial_output_path(&output, "incomplete"), b"x").unwrap();
         fs::create_dir_all(directory.join("subdirectory")).unwrap();
         let inputs = collect_inputs(&directory, &output).unwrap();
         let names: Vec<_> = inputs.iter().map(|path| get_file_name(path)).collect();
+        #[cfg(unix)]
+        assert_eq!(names, ["alpha.bin", "mid.so", "sample-link", "zeta.bin"]);
+        #[cfg(not(unix))]
         assert_eq!(names, ["alpha.bin", "mid.so", "zeta.bin"]);
         fs::remove_dir_all(directory).unwrap();
     }
