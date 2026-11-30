@@ -384,38 +384,46 @@ struct DirectoryOutcome {
 }
 
 /// Analyse every input in `directory`. `on_file(index, total, path)` runs
-/// before each file and returns false to cancel; results gathered until then
-/// are written to the `.cancelled` report.
+/// before each file. Cancellation before a file or during the final load
+/// routes the collected results to the `.cancelled` report.
 fn analyse_directory(
     directory: &Path,
     output_file: &Path,
-    on_file: &dyn Fn(usize, usize, &Path) -> bool,
+    on_file: &dyn Fn(usize, usize, &Path),
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DirectoryOutcome, Box<dyn std::error::Error>> {
-    analyse_directory_with_loader(directory, output_file, on_file, &analyse_binary)
+    analyse_directory_with_loader(
+        directory,
+        output_file,
+        on_file,
+        is_cancelled,
+        &analyse_binary,
+    )
 }
 
 fn analyse_directory_with_loader(
     directory: &Path,
     output_file: &Path,
-    on_file: &dyn Fn(usize, usize, &Path) -> bool,
+    on_file: &dyn Fn(usize, usize, &Path),
+    is_cancelled: &dyn Fn() -> bool,
     load: &dyn Fn(&Path) -> Option<BinaryAnalysisResult>,
 ) -> Result<DirectoryOutcome, Box<dyn std::error::Error>> {
     let binary_paths = collect_inputs(directory, output_file)?;
 
     let mut results = Vec::new();
     let mut failed = Vec::new();
-    let mut cancelled = false;
     for (index, path) in binary_paths.iter().enumerate() {
-        if !on_file(index, binary_paths.len(), path) {
-            cancelled = true;
+        if is_cancelled() {
             break;
         }
+        on_file(index, binary_paths.len(), path);
         match load(path) {
             Some(result) => results.push(result),
             None => failed.push(get_file_name(path)),
         }
     }
 
+    let cancelled = is_cancelled();
     let report = if cancelled {
         partial_output_path(output_file, "cancelled")
     } else if !failed.is_empty() {
@@ -532,55 +540,55 @@ fn analyse_directory_callback(_bv: &BinaryView) {
             let logger = Logger::new("rust_binary_analysis");
             let task = BackgroundTask::new("Analysing binaries", true);
             let _guard = task.enter();
-            let outcome =
-                analyse_directory(&directory_path, &output_file, &|index, total, path| {
-                    if task.is_cancelled() {
-                        return false;
-                    }
+            let outcome = analyse_directory(
+                &directory_path,
+                &output_file,
+                &|index, total, path| {
                     let name = get_file_name(path);
                     task.set_progress_text(&format!("Analysing {}/{}: {}", index + 1, total, name));
                     logger.log(
                         BnLogLevel::InfoLog,
                         &format!("Analysing {}/{}: {}", index + 1, total, name),
                     );
-                    true
-                })
-                .map(|outcome| {
-                    let message = outcome_message(&outcome);
-                    let partial = outcome.cancelled || !outcome.failed.is_empty();
-                    logger.log(
-                        if partial {
-                            BnLogLevel::WarningLog
-                        } else {
-                            BnLogLevel::InfoLog
-                        },
-                        &message.replace('\n', " "),
-                    );
-                    (
-                        if outcome.cancelled {
-                            "Analysis Cancelled".to_string()
-                        } else if !outcome.failed.is_empty() {
-                            "Analysis Incomplete".to_string()
-                        } else {
-                            "Analysis Complete".to_string()
-                        },
-                        message,
-                        if partial {
-                            binaryninjacore_sys::BNMessageBoxIcon::WarningIcon
-                        } else {
-                            binaryninjacore_sys::BNMessageBoxIcon::InformationIcon
-                        },
-                    )
-                })
-                .unwrap_or_else(|error| {
-                    let message = format!("Error during analysis: {}", error);
-                    logger.log(BnLogLevel::ErrorLog, &message);
-                    (
-                        "Error".to_string(),
-                        message,
-                        binaryninjacore_sys::BNMessageBoxIcon::ErrorIcon,
-                    )
-                });
+                },
+                &|| task.is_cancelled(),
+            )
+            .map(|outcome| {
+                let message = outcome_message(&outcome);
+                let partial = outcome.cancelled || !outcome.failed.is_empty();
+                logger.log(
+                    if partial {
+                        BnLogLevel::WarningLog
+                    } else {
+                        BnLogLevel::InfoLog
+                    },
+                    &message.replace('\n', " "),
+                );
+                (
+                    if outcome.cancelled {
+                        "Analysis Cancelled".to_string()
+                    } else if !outcome.failed.is_empty() {
+                        "Analysis Incomplete".to_string()
+                    } else {
+                        "Analysis Complete".to_string()
+                    },
+                    message,
+                    if partial {
+                        binaryninjacore_sys::BNMessageBoxIcon::WarningIcon
+                    } else {
+                        binaryninjacore_sys::BNMessageBoxIcon::InformationIcon
+                    },
+                )
+            })
+            .unwrap_or_else(|error| {
+                let message = format!("Error during analysis: {}", error);
+                logger.log(BnLogLevel::ErrorLog, &message);
+                (
+                    "Error".to_string(),
+                    message,
+                    binaryninjacore_sys::BNMessageBoxIcon::ErrorIcon,
+                )
+            });
             binaryninja::main_thread::execute_on_main_thread(move || {
                 interaction::show_message_box(
                     &outcome.0,
@@ -717,10 +725,14 @@ mod tests {
         fs::write(&output, b"previous complete report").unwrap();
         fs::write(directory.join("sample.bin"), b"x").unwrap();
         // Cancel before the first file, so no Binary Ninja load is attempted.
-        let outcome = analyse_directory(&directory, &output, &|_, total, _| {
-            assert_eq!(total, 1);
-            false
-        })
+        let outcome = analyse_directory(
+            &directory,
+            &output,
+            &|_, _, _| {
+                panic!("cancelled scan should never start loading input");
+            },
+            &|| true,
+        )
         .unwrap();
         assert!(outcome.cancelled);
         assert_eq!(outcome.analysed, 0);
@@ -748,7 +760,8 @@ mod tests {
         fs::write(&output, b"complete report").unwrap();
         fs::write(directory.join("broken.bin"), b"broken").unwrap();
         let outcome =
-            analyse_directory_with_loader(&directory, &output, &|_, _, _| true, &|_| None).unwrap();
+            analyse_directory_with_loader(&directory, &output, &|_, _, _| {}, &|| false, &|_| None)
+                .unwrap();
         assert!(!outcome.cancelled);
         assert_eq!(outcome.failed, ["broken.bin"]);
         assert_eq!(outcome.report, partial_output_path(&output, "incomplete"));
@@ -763,6 +776,33 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_final_load_preserves_complete_report() {
+        let directory =
+            std::env::temp_dir().join(format!("analysis_final_cancel_{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("binary_analysis_results.parquet");
+        fs::write(&output, b"complete report").unwrap();
+        fs::write(directory.join("sample.bin"), b"sample").unwrap();
+        let cancelled = std::cell::Cell::new(false);
+        let outcome = analyse_directory_with_loader(
+            &directory,
+            &output,
+            &|_, _, _| {},
+            &|| cancelled.get(),
+            &|_| {
+                cancelled.set(true);
+                Some(sample_result())
+            },
+        )
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.analysed, 1);
+        assert_eq!(outcome.report, partial_output_path(&output, "cancelled"));
+        assert_eq!(fs::read(&output).unwrap(), b"complete report");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn average_complexity_does_not_overflow_u32_total() {
         assert_eq!(average_complexity(&[]), 0.0);
         assert_eq!(average_complexity(&[1, 3]), 2.0);
@@ -772,9 +812,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn non_empty_parquet_export_has_consistent_column_lengths() {
-        let result = BinaryAnalysisResult {
+    fn sample_result() -> BinaryAnalysisResult {
+        BinaryAnalysisResult {
             binary: "sample.bin".to_string(),
             file_hash: get_hash(b"sample"),
             architecture: "test".to_string(),
@@ -785,7 +824,12 @@ mod tests {
             strings: vec![],
             segments: vec![],
             xrefs_to_system: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn non_empty_parquet_export_has_consistent_column_lengths() {
+        let result = sample_result();
         let output = std::env::temp_dir().join(format!(
             "rust_binary_analysis_{}_column_lengths.parquet",
             std::process::id()

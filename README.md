@@ -82,8 +82,9 @@ across runs. Each binary's view is closed after analysis, so memory use does
 not grow with the number of files.
 
 The scan runs as a background task: the status bar shows
-`Analysing <n>/<total>: <file>` and the same line goes to the Log panel. The
-task can be cancelled between files. A cancelled scan writes the binaries it
+`Analysing <n>/<total>: <file>` and the same line goes to the Log panel.
+Cancellation takes effect at the next file boundary, including after the final
+load. A cancelled scan writes the binaries it
 finished to `binary_analysis_results.cancelled.parquet` and leaves the last
 complete report untouched. The completion dialog names any files Binary Ninja
 could not load. If any file fails to load, the scan instead writes
