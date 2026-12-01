@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct AtomicOutput {
-    pub(crate) file: File,
+    file: Option<File>,
     temporary: PathBuf,
-    destination: PathBuf,
+    committed: bool,
 }
 
 impl AtomicOutput {
@@ -29,9 +29,9 @@ impl AtomicOutput {
             {
                 Ok(file) => {
                     return Ok(Self {
-                        file,
+                        file: Some(file),
                         temporary,
-                        destination: destination.into(),
+                        committed: false,
                     })
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -40,15 +40,31 @@ impl AtomicOutput {
         }
     }
 
-    pub(crate) fn commit(self) -> io::Result<()> {
-        self.file.sync_all()?;
-        fs::rename(&self.temporary, &self.destination)
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        self.file
+            .as_mut()
+            .expect("atomic output file is still open before commit")
+    }
+
+    pub(crate) fn commit_to(mut self, destination: &Path) -> io::Result<()> {
+        // Sync and close the handle before renaming so Windows does not reject
+        // renaming an open file.
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+            drop(file);
+        }
+        fs::rename(&self.temporary, destination)?;
+        self.committed = true;
+        Ok(())
     }
 }
 
 impl Drop for AtomicOutput {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temporary);
+        self.file.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.temporary);
+        }
     }
 }
 
@@ -69,13 +85,13 @@ mod tests {
         fs::write(&destination, b"previous").unwrap();
         {
             let mut pending = AtomicOutput::new(&destination).unwrap();
-            pending.file.write_all(b"incomplete").unwrap();
+            pending.file_mut().write_all(b"incomplete").unwrap();
             assert_eq!(fs::read(&destination).unwrap(), b"previous");
         }
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         let mut pending = AtomicOutput::new(&destination).unwrap();
-        pending.file.write_all(b"complete").unwrap();
-        pending.commit().unwrap();
+        pending.file_mut().write_all(b"complete").unwrap();
+        pending.commit_to(&destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"complete");
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_dir_all(directory).unwrap();

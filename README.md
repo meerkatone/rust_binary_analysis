@@ -75,11 +75,15 @@ A Binary Ninja plugin written in Rust that performs comprehensive security-focus
 
 Every regular file at the top level of the directory is analysed, except
 hidden files (names starting with `.`, such as `.DS_Store`) and the results
-files this plugin writes. The scanner resolves each existing report path once
-and uses the resolved paths to skip symbolic links to those reports. Files
-are analysed in sorted name order, so report rows are stable
-across runs. Each binary's view is closed after analysis, so memory use does
-not grow with the number of files.
+files this plugin writes. The scanner resolves each existing regular report
+path once and uses those paths to skip symbolic links to existing reports
+(without skipping real input binaries if a report name is itself a symlink).
+Files are analysed in sorted name order, so report rows are stable across runs.
+Each binary's analysis result is streamed as its own SNAPPY-compressed Parquet
+record batch and its view is closed immediately after analysis, so memory use
+stays bounded by one binary rather than growing with the number of files. A
+concurrent-scan guard prevents launching two overlapping directory scans at
+once.
 
 The scan runs as a background task: the status bar shows
 `Analysing <n>/<total>: <file>` and the same line goes to the Log panel.
@@ -163,15 +167,17 @@ cargo clean
 
 ## Validation
 
-As of 16 October 2026, `cargo test --locked` passes all 4 tests and
-`cargo clippy --locked --all-targets -- -D warnings` is clean. On macOS, set
-`DYLD_LIBRARY_PATH` to the active application's `Contents/MacOS` directory
-when the test executable cannot locate the BN core. The tests cover graph
-complexity, directory selection, and Parquet output. The rebuilt command also
-passed in Binary Ninja Personal 6.1.10951-dev: its Parquet output includes both
-the `_system` caller and import-address reference, and JSON decoding preserves
-an analyst function name containing a quote and backslash. This was checked
-with a scratch BNDB through the registered GUI command.
+`cargo test --locked` passes all 13 tests (covering graph complexity with
+connected components, entropy, streaming file statistics, directory selection,
+concurrent-scan guard, streaming Parquet output, and cancellation/failure
+report preservation) and `cargo clippy --locked --all-targets -- -D warnings`
+is clean. On macOS, set `BINARYNINJADIR` and `DYLD_FALLBACK_LIBRARY_PATH` to
+the active application's `Contents/MacOS` directory when building and running
+the test executable. The rebuilt command also passed in Binary Ninja Personal
+6.1.10951-dev: its Parquet output includes both the `_system` caller and
+import-address reference, and JSON decoding preserves an analyst function name
+containing a quote and backslash. This was checked with a scratch BNDB through
+the registered GUI command.
 
 ## License
 

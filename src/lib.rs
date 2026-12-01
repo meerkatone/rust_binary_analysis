@@ -14,11 +14,33 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
+
+static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct ScanGuard;
+
+impl ScanGuard {
+    fn try_acquire() -> Option<Self> {
+        SCAN_RUNNING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        SCAN_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 const DANGEROUS_FUNCTIONS: &[&str] = &[
     "system",
@@ -88,21 +110,49 @@ fn get_hash(data: &[u8]) -> String {
 
 fn calculate_cyclomatic_complexity(function: &Function) -> u32 {
     let basic_blocks = function.basic_blocks();
-    let edges: u64 = basic_blocks
-        .iter()
-        .map(|block| block.outgoing_edges().len() as u64)
-        .sum();
-    let nodes = basic_blocks.len() as u64;
-
+    let nodes = basic_blocks.len();
     if nodes == 0 {
         return 1;
     }
 
-    complexity_from_counts(edges, nodes)
+    let mut block_index: HashMap<u64, usize> = HashMap::with_capacity(nodes);
+    for (idx, block) in basic_blocks.iter().enumerate() {
+        block_index.insert(block.start(), idx);
+    }
+
+    let mut parent: Vec<usize> = (0..nodes).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    let mut edges: u64 = 0;
+    for (idx, block) in basic_blocks.iter().enumerate() {
+        let outgoing = block.outgoing_edges();
+        edges += outgoing.len() as u64;
+        for edge in &outgoing {
+            if let Some(&target_idx) = block_index.get(&edge.target.start()) {
+                let ra = find(&mut parent, idx);
+                let rb = find(&mut parent, target_idx);
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+
+    let components = (0..nodes)
+        .filter(|&idx| find(&mut parent, idx) == idx)
+        .count() as u64;
+    complexity_from_counts(edges, nodes as u64, components.max(1))
 }
 
-fn complexity_from_counts(edges: u64, nodes: u64) -> u32 {
-    let complexity = (i128::from(edges) - i128::from(nodes) + 2).clamp(1, i128::from(u32::MAX));
+fn complexity_from_counts(edges: u64, nodes: u64, components: u64) -> u32 {
+    let complexity = (i128::from(edges) - i128::from(nodes) + 2 * i128::from(components))
+        .clamp(1, i128::from(u32::MAX));
     complexity as u32
 }
 
@@ -348,15 +398,21 @@ fn collect_inputs(directory: &Path, output_file: &Path) -> std::io::Result<Vec<P
         partial_output_path(output_file, "cancelled"),
         partial_output_path(output_file, "incomplete"),
     ];
-    let resolved_reports = reports.each_ref().map(|path| fs::canonicalize(path).ok());
+    // Only treat regular report files (not symlinks pointing to real inputs) as
+    // canonical report targets so a symlinked report cannot hide an input file.
+    let resolved_reports = reports.each_ref().map(|path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|_| fs::canonicalize(path).ok())
+    });
     let has_existing_report = resolved_reports.iter().any(Option::is_some);
     let mut paths = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
         let hidden = path
             .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with('.'));
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
         if hidden || reports.contains(&path) || !path.is_file() {
             continue;
         }
@@ -401,6 +457,73 @@ fn analyse_directory(
     )
 }
 
+fn results_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("Binary", DataType::Utf8, false),
+        Field::new("File_Hash", DataType::Utf8, false),
+        Field::new("Architecture", DataType::Utf8, false),
+        Field::new("Endianness", DataType::Utf8, false),
+        Field::new("Average_Cyclomatic_Complexity", DataType::Float64, false),
+        Field::new("Entropy", DataType::Float64, false),
+        Field::new("Functions", DataType::Utf8, false),
+        Field::new("Strings", DataType::Utf8, false),
+        Field::new("Segments", DataType::Utf8, false),
+        Field::new("Xrefs_to_System", DataType::Utf8, false),
+    ]))
+}
+
+fn record_batch_for_results(
+    results: &[BinaryAnalysisResult],
+    schema: &Arc<Schema>,
+) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    let len = results.len();
+    let mut binary_names = Vec::with_capacity(len);
+    let mut file_hashes = Vec::with_capacity(len);
+    let mut architectures = Vec::with_capacity(len);
+    let mut endiannesses = Vec::with_capacity(len);
+    let mut avg_complexities = Vec::with_capacity(len);
+    let mut entropies = Vec::with_capacity(len);
+    let mut functions_json = Vec::with_capacity(len);
+    let mut strings_json = Vec::with_capacity(len);
+    let mut segments_json = Vec::with_capacity(len);
+    let mut xrefs_json = Vec::with_capacity(len);
+
+    for result in results {
+        binary_names.push(result.binary.as_str());
+        file_hashes.push(result.file_hash.as_str());
+        architectures.push(result.architecture.as_str());
+        endiannesses.push(result.endianness.as_str());
+        avg_complexities.push(result.average_cyclomatic_complexity);
+        entropies.push(result.entropy);
+        functions_json.push(serde_json::to_string(&result.functions)?);
+        strings_json.push(serde_json::to_string(&result.strings)?);
+        segments_json.push(serde_json::to_string(&result.segments)?);
+        xrefs_json.push(serde_json::to_string(&result.xrefs_to_system)?);
+    }
+
+    Ok(RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(binary_names)),
+            Arc::new(StringArray::from(file_hashes)),
+            Arc::new(StringArray::from(architectures)),
+            Arc::new(StringArray::from(endiannesses)),
+            Arc::new(Float64Array::from(avg_complexities)),
+            Arc::new(Float64Array::from(entropies)),
+            Arc::new(StringArray::from(functions_json)),
+            Arc::new(StringArray::from(strings_json)),
+            Arc::new(StringArray::from(segments_json)),
+            Arc::new(StringArray::from(xrefs_json)),
+        ],
+    )?)
+}
+
+fn parquet_writer_properties() -> WriterProperties {
+    WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::SNAPPY)
+        .build()
+}
+
 fn analyse_directory_with_loader(
     directory: &Path,
     output_file: &Path,
@@ -409,8 +532,17 @@ fn analyse_directory_with_loader(
     load: &dyn Fn(&Path) -> Option<BinaryAnalysisResult>,
 ) -> Result<DirectoryOutcome, Box<dyn std::error::Error>> {
     let binary_paths = collect_inputs(directory, output_file)?;
+    let schema = results_schema();
+    // Stream one RecordBatch per binary into a same-directory temporary file so
+    // memory stays bounded by one binary's analysis rather than the whole folder.
+    let mut output = atomic_output::AtomicOutput::new(output_file)?;
+    let mut writer = ArrowWriter::try_new(
+        output.file_mut(),
+        schema.clone(),
+        Some(parquet_writer_properties()),
+    )?;
 
-    let mut results = Vec::new();
+    let mut analysed = 0usize;
     let mut failed = Vec::new();
     for (index, path) in binary_paths.iter().enumerate() {
         if is_cancelled() {
@@ -418,9 +550,18 @@ fn analyse_directory_with_loader(
         }
         on_file(index, binary_paths.len(), path);
         match load(path) {
-            Some(result) => results.push(result),
+            Some(result) => {
+                let batch = record_batch_for_results(std::slice::from_ref(&result), &schema)?;
+                writer.write(&batch)?;
+                analysed += 1;
+            }
             None => failed.push(get_file_name(path)),
         }
+    }
+
+    if analysed == 0 {
+        let empty = record_batch_for_results(&[], &schema)?;
+        writer.write(&empty)?;
     }
 
     let cancelled = is_cancelled();
@@ -431,80 +572,43 @@ fn analyse_directory_with_loader(
     } else {
         output_file.to_path_buf()
     };
-    write_results_to_parquet(&results, &report)?;
+
+    writer.close()?;
+    output.commit_to(&report)?;
 
     Ok(DirectoryOutcome {
-        analysed: results.len(),
+        analysed,
         failed,
         cancelled,
         report,
     })
 }
 
+#[cfg(test)]
 fn write_results_to_parquet(
     results: &[BinaryAnalysisResult],
     output_file: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let schema = Schema::new(vec![
-        Field::new("Binary", DataType::Utf8, false),
-        Field::new("File_Hash", DataType::Utf8, false),
-        Field::new("Architecture", DataType::Utf8, false),
-        Field::new("Endianness", DataType::Utf8, false),
-        Field::new("Average_Cyclomatic_Complexity", DataType::Float64, false),
-        Field::new("Entropy", DataType::Float64, false),
-        Field::new("Functions", DataType::Utf8, false), // Simplified as JSON string
-        Field::new("Strings", DataType::Utf8, false),   // Simplified as JSON string
-        Field::new("Segments", DataType::Utf8, false),  // Simplified as JSON string
-        Field::new("Xrefs_to_System", DataType::Utf8, false), // Simplified as JSON string
-    ]);
-
-    let mut binary_names = Vec::new();
-    let mut file_hashes = Vec::new();
-    let mut architectures = Vec::new();
-    let mut endiannesses = Vec::new();
-    let mut avg_complexities = Vec::new();
-    let mut entropies = Vec::new();
-    let mut functions_json = Vec::new();
-    let mut strings_json = Vec::new();
-    let mut segments_json = Vec::new();
-    let mut xrefs_json = Vec::new();
-
-    for result in results {
-        binary_names.push(result.binary.clone());
-        file_hashes.push(result.file_hash.clone());
-        architectures.push(result.architecture.clone());
-        endiannesses.push(result.endianness.clone());
-        avg_complexities.push(result.average_cyclomatic_complexity);
-        entropies.push(result.entropy);
-        functions_json.push(serde_json::to_string(&result.functions)?);
-        strings_json.push(serde_json::to_string(&result.strings)?);
-        segments_json.push(serde_json::to_string(&result.segments)?);
-        xrefs_json.push(serde_json::to_string(&result.xrefs_to_system)?);
-    }
-
-    let batch = RecordBatch::try_new(
-        std::sync::Arc::new(schema),
-        vec![
-            std::sync::Arc::new(StringArray::from(binary_names)),
-            std::sync::Arc::new(StringArray::from(file_hashes)),
-            std::sync::Arc::new(StringArray::from(architectures)),
-            std::sync::Arc::new(StringArray::from(endiannesses)),
-            std::sync::Arc::new(Float64Array::from(avg_complexities)),
-            std::sync::Arc::new(Float64Array::from(entropies)),
-            std::sync::Arc::new(StringArray::from(functions_json)),
-            std::sync::Arc::new(StringArray::from(strings_json)),
-            std::sync::Arc::new(StringArray::from(segments_json)),
-            std::sync::Arc::new(StringArray::from(xrefs_json)),
-        ],
+    let schema = results_schema();
+    let mut output = atomic_output::AtomicOutput::new(output_file)?;
+    let mut writer = ArrowWriter::try_new(
+        output.file_mut(),
+        schema.clone(),
+        Some(parquet_writer_properties()),
     )?;
 
-    let mut output = atomic_output::AtomicOutput::new(output_file)?;
-    let props = WriterProperties::builder().build();
-    let mut writer = ArrowWriter::try_new(&mut output.file, batch.schema(), Some(props))?;
+    if results.is_empty() {
+        let empty = record_batch_for_results(&[], &schema)?;
+        writer.write(&empty)?;
+    } else {
+        for result in results {
+            let batch = record_batch_for_results(std::slice::from_ref(result), &schema)?;
+            writer.write(&batch)?;
+        }
+    }
 
-    writer.write(&batch)?;
     writer.close()?;
-    output.commit()?;
+    output.commit_to(output_file)?;
 
     Ok(())
 }
@@ -531,12 +635,22 @@ fn outcome_message(outcome: &DirectoryOutcome) -> String {
 }
 
 fn analyse_directory_callback(_bv: &BinaryView) {
+    let Some(scan_guard) = ScanGuard::try_acquire() else {
+        interaction::show_message_box(
+            "Analysis Already Running",
+            "A directory analysis is already in progress. Wait for it to finish or cancel it first.",
+            binaryninjacore_sys::BNMessageBoxButtonSet::OKButtonSet,
+            binaryninjacore_sys::BNMessageBoxIcon::WarningIcon,
+        );
+        return;
+    };
     if let Some(directory) =
         interaction::get_directory_name_input("Select directory of binaries to analyse", "")
     {
         let directory_path = directory;
         let output_file = directory_path.join("binary_analysis_results.parquet");
         thread::spawn(move || {
+            let _scan_guard = scan_guard;
             let logger = Logger::new("rust_binary_analysis");
             let task = BackgroundTask::new("Analysing binaries", true);
             let _guard = task.enter();
@@ -617,10 +731,38 @@ mod tests {
 
     #[test]
     fn complexity_handles_acyclic_and_branching_graphs_without_underflow() {
-        assert_eq!(complexity_from_counts(0, 1), 1);
-        assert_eq!(complexity_from_counts(1099, 1100), 1);
-        assert_eq!(complexity_from_counts(4, 4), 2);
-        assert_eq!(complexity_from_counts(u64::MAX, 1), u32::MAX);
+        assert_eq!(complexity_from_counts(0, 1, 1), 1);
+        assert_eq!(complexity_from_counts(1099, 1100, 1), 1);
+        assert_eq!(complexity_from_counts(4, 4, 1), 2);
+        assert_eq!(complexity_from_counts(0, 2, 2), 2);
+        assert_eq!(complexity_from_counts(u64::MAX, 1, 1), u32::MAX);
+    }
+
+    #[test]
+    fn scan_guard_prevents_concurrent_scans_and_resets_on_drop() {
+        let first = ScanGuard::try_acquire();
+        assert!(first.is_some());
+        assert!(ScanGuard::try_acquire().is_none());
+        drop(first);
+        assert!(ScanGuard::try_acquire().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn report_symlink_to_input_does_not_exclude_input_binary() {
+        let directory = std::env::temp_dir().join(format!(
+            "rust_binary_analysis_{}_symlink_input",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let input = directory.join("alpha.bin");
+        fs::write(&input, b"payload").unwrap();
+        let output = directory.join("binary_analysis_results.parquet");
+        std::os::unix::fs::symlink(&input, &output).unwrap();
+        let inputs = collect_inputs(&directory, &output).unwrap();
+        assert_eq!(inputs, vec![input]);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
