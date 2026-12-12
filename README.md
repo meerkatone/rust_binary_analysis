@@ -29,8 +29,9 @@ A Binary Ninja plugin written in Rust that performs comprehensive security-focus
 
 2. Set up Binary Ninja environment (if needed):
    ```bash
-   export BINJA_DIR="/path/to/your/binaryninja/installation"
+   export BINARYNINJADIR="/path/to/your/binaryninja/installation"
    ```
+   (`build.rs` also falls back to `BINJA_DIR` if `BINARYNINJADIR` is unset.)
 
 3. Build the plugin:
    ```bash
@@ -79,11 +80,12 @@ files this plugin writes. The scanner resolves each existing regular report
 path once and uses those paths to skip symbolic links to existing reports
 (without skipping real input binaries if a report name is itself a symlink).
 Files are analysed in sorted name order, so report rows are stable across runs.
-Each binary's analysis result is streamed as its own SNAPPY-compressed Parquet
-record batch and its view is closed immediately after analysis, so memory use
-stays bounded by one binary rather than growing with the number of files. A
-concurrent-scan guard prevents launching two overlapping directory scans at
-once.
+Each binary's analysis result is streamed and flushed as its own SNAPPY-compressed
+Parquet row group and its view is closed immediately after analysis, so memory use
+stays bounded by one binary rather than growing with the number of files. Reports
+use a unique temporary file beside the destination, followed by close, sync, and
+atomic rename so failed exports preserve any existing report. A concurrent-scan
+guard prevents launching two overlapping directory scans at once.
 
 The scan runs as a background task: the status bar shows
 `Analysing <n>/<total>: <file>` and the same line goes to the Log panel.
@@ -167,9 +169,9 @@ cargo clean
 
 ## Validation
 
-`cargo test --locked` passes all 13 tests (covering graph complexity with
+`cargo test --locked` passes all 14 tests (covering graph complexity with
 connected components, entropy, streaming file statistics, directory selection,
-concurrent-scan guard, streaming Parquet output, and cancellation/failure
+concurrent-scan guard, streaming per-binary Parquet row groups, and cancellation/failure
 report preservation) and `cargo clippy --locked --all-targets -- -D warnings`
 is clean. On macOS, set `BINARYNINJADIR` and `DYLD_FALLBACK_LIBRARY_PATH` to
 the active application's `Contents/MacOS` directory when building and running
@@ -186,6 +188,3 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Contributing
 
 Contributions are welcome! Please feel free to submit pull requests or open issues for bugs and feature requests.
-
-Reports now use a unique temporary file beside the destination, followed by
-close, sync, and atomic rename. Failed exports preserve an existing report.

@@ -204,9 +204,14 @@ fn compute_entropy(data: &[u8]) -> f64 {
     entropy_from_counts(&counts)
 }
 
-fn decode_string(bv: &BinaryView, start: u64, length: usize, ty: StringType) -> String {
+fn decode_string(
+    bv: &BinaryView,
+    start: u64,
+    length: usize,
+    ty: StringType,
+    little_endian: bool,
+) -> String {
     let data = bv.read_vec(start, length);
-    let little_endian = matches!(bv.default_endianness(), Endianness::LittleEndian);
     match ty {
         StringType::Utf16String => {
             let units = data
@@ -236,7 +241,7 @@ fn decode_string(bv: &BinaryView, start: u64, length: usize, ty: StringType) -> 
                 }
             })
             .take_while(|value| *value != 0)
-            .filter_map(char::from_u32)
+            .map(|value| char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect(),
         _ => String::from_utf8_lossy(&data)
             .trim_end_matches('\0')
@@ -311,8 +316,8 @@ fn analyse_binary(path: &Path) -> Option<BinaryAnalysisResult> {
     let bv = binaryninja::load(path)?;
 
     let functions = bv.functions();
-    let mut complexities = Vec::new();
-    let mut function_info = Vec::new();
+    let mut complexities = Vec::with_capacity(functions.len());
+    let mut function_info = Vec::with_capacity(functions.len());
 
     for function in &functions {
         let cc = calculate_cyclomatic_complexity(&function);
@@ -333,6 +338,7 @@ fn analyse_binary(path: &Path) -> Option<BinaryAnalysisResult> {
 
     let filename = get_file_name(path);
     let architecture = get_architecture(&bv);
+    let little_endian = matches!(bv.default_endianness(), Endianness::LittleEndian);
     let endianness = get_endianness(&bv);
 
     let strings: Vec<(String, String)> = bv
@@ -340,7 +346,7 @@ fn analyse_binary(path: &Path) -> Option<BinaryAnalysisResult> {
         .iter()
         .map(|s| {
             (
-                decode_string(&bv, s.start, s.length, s.ty),
+                decode_string(&bv, s.start, s.length, s.ty, little_endian),
                 format!("0x{:x}", s.start),
             )
         })
@@ -553,6 +559,7 @@ fn analyse_directory_with_loader(
             Some(result) => {
                 let batch = record_batch_for_results(std::slice::from_ref(&result), &schema)?;
                 writer.write(&batch)?;
+                writer.flush()?;
                 analysed += 1;
             }
             None => failed.push(get_file_name(path)),
@@ -659,11 +666,9 @@ fn analyse_directory_callback(_bv: &BinaryView) {
                 &output_file,
                 &|index, total, path| {
                     let name = get_file_name(path);
-                    task.set_progress_text(&format!("Analysing {}/{}: {}", index + 1, total, name));
-                    logger.log(
-                        BnLogLevel::InfoLog,
-                        &format!("Analysing {}/{}: {}", index + 1, total, name),
-                    );
+                    let progress = format!("Analysing {}/{}: {}", index + 1, total, name);
+                    task.set_progress_text(&progress);
+                    logger.log(BnLogLevel::InfoLog, &progress);
                 },
                 &|| task.is_cancelled(),
             )
@@ -979,5 +984,30 @@ mod tests {
         write_results_to_parquet(&[result], &output).unwrap();
         assert!(fs::metadata(&output).unwrap().len() > 0);
         fs::remove_file(output).unwrap();
+    }
+
+    #[test]
+    fn directory_analysis_flushes_one_row_group_per_binary() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let directory =
+            std::env::temp_dir().join(format!("analysis_row_groups_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("binary_analysis_results.parquet");
+        fs::write(directory.join("a.bin"), b"aaa").unwrap();
+        fs::write(directory.join("b.bin"), b"bbb").unwrap();
+
+        let outcome =
+            analyse_directory_with_loader(&directory, &output, &|_, _, _| {}, &|| false, &|_| {
+                Some(sample_result())
+            })
+            .unwrap();
+        assert_eq!(outcome.analysed, 2);
+
+        let reader = SerializedFileReader::new(fs::File::open(&output).unwrap()).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 2);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import struct
 import subprocess
 import tempfile
@@ -14,15 +15,27 @@ from pathlib import Path
 LC_SYMTAB = 0x2
 LC_DYSYMTAB = 0xB
 LC_SEGMENT_64 = 0x19
+LC_CODE_SIGNATURE = 0x1D
+LC_SEGMENT_SPLIT_INFO = 0x1E
+LC_DYLD_INFO = 0x22
 LC_FUNCTION_STARTS = 0x26
 LC_DATA_IN_CODE = 0x29
+LC_DYLIB_CODE_SIGN_DRS = 0x2B
+LC_LINKER_OPTIMIZATION_HINT = 0x2E
+LC_ATOM_INFO = 0x36
+LC_DYLD_INFO_ONLY = 0x80000022
 LC_DYLD_EXPORTS_TRIE = 0x80000033
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
 _LINKEDIT_DATA_COMMANDS = {
+    LC_CODE_SIGNATURE,
+    LC_SEGMENT_SPLIT_INFO,
     LC_FUNCTION_STARTS,
     LC_DATA_IN_CODE,
+    LC_DYLIB_CODE_SIGN_DRS,
+    LC_LINKER_OPTIMIZATION_HINT,
+    LC_ATOM_INFO,
     LC_DYLD_EXPORTS_TRIE,
     LC_DYLD_CHAINED_FIXUPS,
 }
@@ -51,7 +64,7 @@ def _parse_commands(data: bytes, path: Path) -> tuple[int, int, int, list[tuple[
                 raise ValueError(f"{path}: truncated LC_SYMTAB command")
             symtab_command = offset
         elif command == LC_SEGMENT_64:
-            if command_size < 56:
+            if command_size < 72:
                 raise ValueError(f"{path}: truncated LC_SEGMENT_64 command")
             segment_name = bytes(data[offset + 8 : offset + 24]).rstrip(b"\0")
             if segment_name == b"__LINKEDIT":
@@ -75,9 +88,31 @@ def _validate_no_trailing_payloads(
                     f"{path}: LINKEDIT payload (cmd {command:#x} at {dataoff:#x}) "
                     f"lies at or after string table ({string_offset:#x})"
                 )
+        elif command == LC_SYMTAB and size >= 24:
+            symoff, nsyms = struct.unpack_from("<II", data, offset + 8)
+            if nsyms > 0 and symoff >= string_offset:
+                raise ValueError(
+                    f"{path}: LC_SYMTAB symbol table at {symoff:#x} lies at or after "
+                    f"string table ({string_offset:#x})"
+                )
+        elif command in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY) and size >= 48:
+            for off_field, size_field in ((8, 12), (16, 20), (24, 28), (32, 36), (40, 44)):
+                table_off, table_size = struct.unpack_from("<II", data, offset + off_field)
+                if table_size > 0 and table_off >= string_offset:
+                    raise ValueError(
+                        f"{path}: LC_DYLD_INFO payload at {table_off:#x} lies at or after "
+                        f"string table ({string_offset:#x})"
+                    )
         elif command == LC_DYSYMTAB and size >= 80:
-            # Check indirectsymoff / extreloff / locreloff pairs when non-empty.
-            for off_field, count_field in ((56, 60), (64, 68), (72, 76)):
+            # Check toc / modtab / extrefsym / indirectsym / extrel / locrel pairs when non-empty.
+            for off_field, count_field in (
+                (32, 36),
+                (40, 44),
+                (48, 52),
+                (56, 60),
+                (64, 68),
+                (72, 76),
+            ):
                 table_off = struct.unpack_from("<I", data, offset + off_field)[0]
                 table_cnt = struct.unpack_from("<I", data, offset + count_field)[0]
                 if table_cnt > 0 and table_off >= string_offset:
@@ -89,11 +124,12 @@ def _validate_no_trailing_payloads(
 
 def repair(path: Path) -> bool:
     raw = path.read_bytes()
-    _, symtab_command, _, _ = _parse_commands(raw, path)
+    _, symtab_command, _, initial_commands = _parse_commands(raw, path)
     string_offset = struct.unpack_from("<I", raw, symtab_command + 16)[0]
     padding = (-string_offset) % 8
     if padding == 0:
         return False
+    has_signature = any(cmd == LC_CODE_SIGNATURE for cmd, _, _ in initial_commands)
 
     # Work on a same-directory temporary copy so an interrupted run or failed
     # codesign never leaves the target dylib corrupt or unsigned.
@@ -102,13 +138,14 @@ def repair(path: Path) -> bool:
     temp_path = Path(temp_name)
     try:
         temp_path.write_bytes(raw)
-        # Removing the signature also removes LC_CODE_SIGNATURE and truncates its
-        # blob, making the string table the final LINKEDIT payload to adjust.
-        subprocess.run(
-            ["codesign", "--remove-signature", str(temp_path)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        if has_signature:
+            # Removing the signature also removes LC_CODE_SIGNATURE and truncates its
+            # blob, making the string table the final LINKEDIT payload to adjust.
+            subprocess.run(
+                ["codesign", "--remove-signature", str(temp_path)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
         data = bytearray(temp_path.read_bytes())
         cputype, symtab_command, linkedit_command, commands = _parse_commands(data, path)
 
@@ -118,11 +155,19 @@ def repair(path: Path) -> bool:
             return False
         if string_offset > len(data):
             raise ValueError(f"{path}: LC_SYMTAB stroff ({string_offset:#x}) exceeds file size")
+        if string_offset + padding > 0xFFFFFFFF:
+            raise ValueError(f"{path}: padded LC_SYMTAB stroff overflows 32-bit offset")
+        linkedit_fileoff = struct.unpack_from("<Q", data, linkedit_command + 40)[0]
+        linkedit_filesize = struct.unpack_from("<Q", data, linkedit_command + 48)[0]
+        if not (linkedit_fileoff <= string_offset <= linkedit_fileoff + linkedit_filesize):
+            raise ValueError(
+                f"{path}: LC_SYMTAB stroff ({string_offset:#x}) lies outside __LINKEDIT "
+                f"({linkedit_fileoff:#x}..{linkedit_fileoff + linkedit_filesize:#x})"
+            )
         _validate_no_trailing_payloads(data, commands, string_offset, path)
 
         struct.pack_into("<I", data, symtab_command + 16, string_offset + padding)
         linkedit_vmsize = struct.unpack_from("<Q", data, linkedit_command + 32)[0]
-        linkedit_filesize = struct.unpack_from("<Q", data, linkedit_command + 48)[0]
         new_filesize = linkedit_filesize + padding
         struct.pack_into("<Q", data, linkedit_command + 48, new_filesize)
         if new_filesize > linkedit_vmsize:
@@ -138,7 +183,7 @@ def repair(path: Path) -> bool:
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        temp_path.chmod(path.stat().st_mode)
+        temp_path.chmod(stat.S_IMODE(path.stat().st_mode))
         os.replace(temp_path, path)
     finally:
         temp_path.unlink(missing_ok=True)
