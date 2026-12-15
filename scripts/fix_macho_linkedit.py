@@ -83,25 +83,25 @@ def _validate_no_trailing_payloads(
     for command, offset, size in commands:
         if command in _LINKEDIT_DATA_COMMANDS and size >= 16:
             dataoff, datasize = struct.unpack_from("<II", data, offset + 8)
-            if datasize > 0 and dataoff >= string_offset:
+            if datasize > 0 and dataoff + datasize > string_offset:
                 raise ValueError(
-                    f"{path}: LINKEDIT payload (cmd {command:#x} at {dataoff:#x}) "
-                    f"lies at or after string table ({string_offset:#x})"
+                    f"{path}: LINKEDIT payload (cmd {command:#x} at {dataoff:#x}+{datasize:#x}) "
+                    f"overlaps or lies after string table ({string_offset:#x})"
                 )
         elif command == LC_SYMTAB and size >= 24:
             symoff, nsyms = struct.unpack_from("<II", data, offset + 8)
-            if nsyms > 0 and symoff >= string_offset:
+            if nsyms > 0 and symoff + nsyms * 16 > string_offset:
                 raise ValueError(
-                    f"{path}: LC_SYMTAB symbol table at {symoff:#x} lies at or after "
+                    f"{path}: LC_SYMTAB symbol table at {symoff:#x} overlaps or lies after "
                     f"string table ({string_offset:#x})"
                 )
         elif command in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY) and size >= 48:
             for off_field, size_field in ((8, 12), (16, 20), (24, 28), (32, 36), (40, 44)):
                 table_off, table_size = struct.unpack_from("<II", data, offset + off_field)
-                if table_size > 0 and table_off >= string_offset:
+                if table_size > 0 and table_off + table_size > string_offset:
                     raise ValueError(
-                        f"{path}: LC_DYLD_INFO payload at {table_off:#x} lies at or after "
-                        f"string table ({string_offset:#x})"
+                        f"{path}: LC_DYLD_INFO payload at {table_off:#x}+{table_size:#x} "
+                        f"overlaps or lies after string table ({string_offset:#x})"
                     )
         elif command == LC_DYSYMTAB and size >= 80:
             # Check toc / modtab / extrefsym / indirectsym / extrel / locrel pairs when non-empty.
@@ -123,6 +123,7 @@ def _validate_no_trailing_payloads(
 
 
 def repair(path: Path) -> bool:
+    path = path.resolve()
     raw = path.read_bytes()
     _, symtab_command, _, initial_commands = _parse_commands(raw, path)
     string_offset = struct.unpack_from("<I", raw, symtab_command + 16)[0]
@@ -149,7 +150,7 @@ def repair(path: Path) -> bool:
         data = bytearray(temp_path.read_bytes())
         cputype, symtab_command, linkedit_command, commands = _parse_commands(data, path)
 
-        string_offset = struct.unpack_from("<I", data, symtab_command + 16)[0]
+        string_offset, string_size = struct.unpack_from("<II", data, symtab_command + 16)
         padding = (-string_offset) % 8
         if padding == 0:
             return False
@@ -159,9 +160,12 @@ def repair(path: Path) -> bool:
             raise ValueError(f"{path}: padded LC_SYMTAB stroff overflows 32-bit offset")
         linkedit_fileoff = struct.unpack_from("<Q", data, linkedit_command + 40)[0]
         linkedit_filesize = struct.unpack_from("<Q", data, linkedit_command + 48)[0]
-        if not (linkedit_fileoff <= string_offset <= linkedit_fileoff + linkedit_filesize):
+        if not (
+            linkedit_fileoff <= string_offset
+            and string_offset + string_size <= linkedit_fileoff + linkedit_filesize
+        ):
             raise ValueError(
-                f"{path}: LC_SYMTAB stroff ({string_offset:#x}) lies outside __LINKEDIT "
+                f"{path}: LC_SYMTAB string table ({string_offset:#x}+{string_size:#x}) lies outside __LINKEDIT "
                 f"({linkedit_fileoff:#x}..{linkedit_fileoff + linkedit_filesize:#x})"
             )
         _validate_no_trailing_payloads(data, commands, string_offset, path)

@@ -5,6 +5,7 @@ use binaryninja::command::register_command;
 use binaryninja::function::Function;
 use binaryninja::interaction;
 use binaryninja::logger::{BnLogLevel, Logger};
+use binaryninja::rc::Ref;
 use binaryninja::Endianness;
 
 use arrow::array::{Float64Array, StringArray};
@@ -15,9 +16,8 @@ use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -83,9 +83,8 @@ struct BinaryAnalysisResult {
 
 fn get_file_name(path: &Path) -> String {
     path.file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("unknown")
-        .to_string()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn get_architecture(bv: &BinaryView) -> String {
@@ -108,16 +107,9 @@ fn get_hash(data: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn calculate_cyclomatic_complexity(function: &Function) -> u32 {
-    let basic_blocks = function.basic_blocks();
-    let nodes = basic_blocks.len();
+fn cyclomatic_complexity_for_graph(nodes: usize, edges: &[(usize, usize)]) -> u32 {
     if nodes == 0 {
         return 1;
-    }
-
-    let mut block_index: HashMap<u64, usize> = HashMap::with_capacity(nodes);
-    for (idx, block) in basic_blocks.iter().enumerate() {
-        block_index.insert(block.start(), idx);
     }
 
     let mut parent: Vec<usize> = (0..nodes).collect();
@@ -129,17 +121,14 @@ fn calculate_cyclomatic_complexity(function: &Function) -> u32 {
         x
     }
 
-    let mut edges: u64 = 0;
-    for (idx, block) in basic_blocks.iter().enumerate() {
-        let outgoing = block.outgoing_edges();
-        edges += outgoing.len() as u64;
-        for edge in &outgoing {
-            if let Some(&target_idx) = block_index.get(&edge.target.start()) {
-                let ra = find(&mut parent, idx);
-                let rb = find(&mut parent, target_idx);
-                if ra != rb {
-                    parent[ra] = rb;
-                }
+    let mut internal_edges: u64 = 0;
+    for &(src, dst) in edges {
+        if src < nodes && dst < nodes {
+            internal_edges += 1;
+            let ra = find(&mut parent, src);
+            let rb = find(&mut parent, dst);
+            if ra != rb {
+                parent[ra] = rb;
             }
         }
     }
@@ -147,7 +136,31 @@ fn calculate_cyclomatic_complexity(function: &Function) -> u32 {
     let components = (0..nodes)
         .filter(|&idx| find(&mut parent, idx) == idx)
         .count() as u64;
-    complexity_from_counts(edges, nodes as u64, components.max(1))
+    complexity_from_counts(internal_edges, nodes as u64, components.max(1))
+}
+
+fn calculate_cyclomatic_complexity(function: &Function) -> u32 {
+    let basic_blocks = function.basic_blocks();
+    let nodes = basic_blocks.len();
+    if nodes == 0 {
+        return 1;
+    }
+
+    let mut block_index: HashMap<(u64, u64), usize> = HashMap::with_capacity(nodes);
+    for (idx, block) in basic_blocks.iter().enumerate() {
+        block_index.insert((block.start(), block.end()), idx);
+    }
+
+    let mut graph_edges = Vec::with_capacity(nodes);
+    for (idx, block) in basic_blocks.iter().enumerate() {
+        for edge in &block.outgoing_edges() {
+            if let Some(&target_idx) = block_index.get(&(edge.target.start(), edge.target.end())) {
+                graph_edges.push((idx, target_idx));
+            }
+        }
+    }
+
+    cyclomatic_complexity_for_graph(nodes, &graph_edges)
 }
 
 fn complexity_from_counts(edges: u64, nodes: u64, components: u64) -> u32 {
@@ -204,14 +217,7 @@ fn compute_entropy(data: &[u8]) -> f64 {
     entropy_from_counts(&counts)
 }
 
-fn decode_string(
-    bv: &BinaryView,
-    start: u64,
-    length: usize,
-    ty: StringType,
-    little_endian: bool,
-) -> String {
-    let data = bv.read_vec(start, length);
+fn decode_string_bytes(data: &[u8], ty: StringType, little_endian: bool) -> String {
     match ty {
         StringType::Utf16String => {
             let units = data
@@ -243,10 +249,25 @@ fn decode_string(
             .take_while(|value| *value != 0)
             .map(|value| char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect(),
-        _ => String::from_utf8_lossy(&data)
-            .trim_end_matches('\0')
-            .to_string(),
+        _ => {
+            let trimmed = match data.iter().position(|&b| b == 0) {
+                Some(pos) => &data[..pos],
+                None => data,
+            };
+            String::from_utf8_lossy(trimmed).into_owned()
+        }
     }
+}
+
+fn decode_string(
+    bv: &BinaryView,
+    start: u64,
+    length: usize,
+    ty: StringType,
+    little_endian: bool,
+) -> String {
+    let data = bv.read_vec(start, length);
+    decode_string_bytes(&data, ty, little_endian)
 }
 
 fn get_segments(bv: &BinaryView) -> Vec<SegmentInfo> {
@@ -309,19 +330,30 @@ fn find_xrefs_to_dangerous_functions(bv: &BinaryView) -> Vec<XrefInfo> {
     xref_info
 }
 
+/// RAII guard ensuring `FileMetadata::close` runs even if analysis unwinds.
+struct ViewGuard(Ref<BinaryView>);
+
+impl Drop for ViewGuard {
+    fn drop(&mut self) {
+        self.0.file().close();
+    }
+}
+
 fn analyse_binary(path: &Path) -> Option<BinaryAnalysisResult> {
     // Hash and entropy describe the original input file, not Binary Ninja's
     // potentially sparse or synthesized virtual address space.
     let (file_hash, entropy) = file_statistics(&mut fs::File::open(path).ok()?).ok()?;
-    let bv = binaryninja::load(path)?;
+    let bv_guard = ViewGuard(binaryninja::load(path)?);
+    let bv = &bv_guard.0;
 
     let functions = bv.functions();
-    let mut complexities = Vec::with_capacity(functions.len());
+    let mut complexity_sum: u128 = 0;
+    let mut function_count: usize = 0;
     let mut function_info = Vec::with_capacity(functions.len());
 
     for function in &functions {
-        let cc = calculate_cyclomatic_complexity(&function);
-        complexities.push(cc);
+        complexity_sum += u128::from(calculate_cyclomatic_complexity(&function));
+        function_count += 1;
         // Debug formatting escaped quotes, backslashes, and control
         // characters in the exported name.
         function_info.push((
@@ -334,29 +366,32 @@ fn analyse_binary(path: &Path) -> Option<BinaryAnalysisResult> {
         ));
     }
 
-    let avg_cc = average_complexity(&complexities);
+    let avg_cc = if function_count == 0 {
+        0.0
+    } else {
+        complexity_sum as f64 / function_count as f64
+    };
 
     let filename = get_file_name(path);
-    let architecture = get_architecture(&bv);
+    let architecture = get_architecture(bv);
     let little_endian = matches!(bv.default_endianness(), Endianness::LittleEndian);
-    let endianness = get_endianness(&bv);
+    let endianness = get_endianness(bv);
 
     let strings: Vec<(String, String)> = bv
         .strings()
         .iter()
         .map(|s| {
             (
-                decode_string(&bv, s.start, s.length, s.ty, little_endian),
+                decode_string(bv, s.start, s.length, s.ty, little_endian),
                 format!("0x{:x}", s.start),
             )
         })
         .collect();
 
-    let segment_info = get_segments(&bv);
-    let xrefs = find_xrefs_to_dangerous_functions(&bv);
+    let segment_info = get_segments(bv);
+    let xrefs = find_xrefs_to_dangerous_functions(bv);
 
-    // Views parented to an open FileMetadata are not freed on drop.
-    bv.file().close();
+    drop(bv_guard);
 
     Some(BinaryAnalysisResult {
         binary: filename,
@@ -372,6 +407,7 @@ fn analyse_binary(path: &Path) -> Option<BinaryAnalysisResult> {
     })
 }
 
+#[cfg(test)]
 fn average_complexity(complexities: &[u32]) -> f64 {
     if complexities.is_empty() {
         return 0.0;
@@ -539,11 +575,12 @@ fn analyse_directory_with_loader(
 ) -> Result<DirectoryOutcome, Box<dyn std::error::Error>> {
     let binary_paths = collect_inputs(directory, output_file)?;
     let schema = results_schema();
-    // Stream one RecordBatch per binary into a same-directory temporary file so
-    // memory stays bounded by one binary's analysis rather than the whole folder.
+    // Stream one RecordBatch per binary into a buffered same-directory temporary
+    // file so memory stays bounded while avoiding unbuffered per-page syscalls.
     let mut output = atomic_output::AtomicOutput::new(output_file)?;
+    let mut buf_writer = BufWriter::new(output.file_mut());
     let mut writer = ArrowWriter::try_new(
-        output.file_mut(),
+        &mut buf_writer,
         schema.clone(),
         Some(parquet_writer_properties()),
     )?;
@@ -581,6 +618,8 @@ fn analyse_directory_with_loader(
     };
 
     writer.close()?;
+    buf_writer.flush()?;
+    drop(buf_writer);
     output.commit_to(&report)?;
 
     Ok(DirectoryOutcome {
@@ -598,8 +637,9 @@ fn write_results_to_parquet(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = results_schema();
     let mut output = atomic_output::AtomicOutput::new(output_file)?;
+    let mut buf_writer = BufWriter::new(output.file_mut());
     let mut writer = ArrowWriter::try_new(
-        output.file_mut(),
+        &mut buf_writer,
         schema.clone(),
         Some(parquet_writer_properties()),
     )?;
@@ -615,6 +655,8 @@ fn write_results_to_parquet(
     }
 
     writer.close()?;
+    buf_writer.flush()?;
+    drop(buf_writer);
     output.commit_to(output_file)?;
 
     Ok(())
@@ -656,67 +698,77 @@ fn analyse_directory_callback(_bv: &BinaryView) {
     {
         let directory_path = directory;
         let output_file = directory_path.join("binary_analysis_results.parquet");
-        thread::spawn(move || {
-            let _scan_guard = scan_guard;
-            let logger = Logger::new("rust_binary_analysis");
-            let task = BackgroundTask::new("Analysing binaries", true);
-            let _guard = task.enter();
-            let outcome = analyse_directory(
-                &directory_path,
-                &output_file,
-                &|index, total, path| {
-                    let name = get_file_name(path);
-                    let progress = format!("Analysing {}/{}: {}", index + 1, total, name);
-                    task.set_progress_text(&progress);
-                    logger.log(BnLogLevel::InfoLog, &progress);
-                },
-                &|| task.is_cancelled(),
-            )
-            .map(|outcome| {
-                let message = outcome_message(&outcome);
-                let partial = outcome.cancelled || !outcome.failed.is_empty();
-                logger.log(
-                    if partial {
-                        BnLogLevel::WarningLog
-                    } else {
-                        BnLogLevel::InfoLog
+        if let Err(err) = thread::Builder::new()
+            .name("rust_binary_analysis".to_string())
+            .spawn(move || {
+                let _scan_guard = scan_guard;
+                let logger = Logger::new("rust_binary_analysis");
+                let task = BackgroundTask::new("Analysing binaries", true);
+                let _guard = task.enter();
+                let outcome = analyse_directory(
+                    &directory_path,
+                    &output_file,
+                    &|index, total, path| {
+                        let name = get_file_name(path);
+                        let progress = format!("Analysing {}/{}: {}", index + 1, total, name);
+                        task.set_progress_text(&progress);
+                        logger.log(BnLogLevel::InfoLog, &progress);
                     },
-                    &message.replace('\n', " "),
-                );
-                (
-                    if outcome.cancelled {
-                        "Analysis Cancelled".to_string()
-                    } else if !outcome.failed.is_empty() {
-                        "Analysis Incomplete".to_string()
-                    } else {
-                        "Analysis Complete".to_string()
-                    },
-                    message,
-                    if partial {
-                        binaryninjacore_sys::BNMessageBoxIcon::WarningIcon
-                    } else {
-                        binaryninjacore_sys::BNMessageBoxIcon::InformationIcon
-                    },
+                    &|| task.is_cancelled(),
                 )
+                .map(|outcome| {
+                    let message = outcome_message(&outcome);
+                    let partial = outcome.cancelled || !outcome.failed.is_empty();
+                    logger.log(
+                        if partial {
+                            BnLogLevel::WarningLog
+                        } else {
+                            BnLogLevel::InfoLog
+                        },
+                        &message.replace('\n', " "),
+                    );
+                    (
+                        if outcome.cancelled {
+                            "Analysis Cancelled".to_string()
+                        } else if !outcome.failed.is_empty() {
+                            "Analysis Incomplete".to_string()
+                        } else {
+                            "Analysis Complete".to_string()
+                        },
+                        message,
+                        if partial {
+                            binaryninjacore_sys::BNMessageBoxIcon::WarningIcon
+                        } else {
+                            binaryninjacore_sys::BNMessageBoxIcon::InformationIcon
+                        },
+                    )
+                })
+                .unwrap_or_else(|error| {
+                    let message = format!("Error during analysis: {}", error);
+                    logger.log(BnLogLevel::ErrorLog, &message);
+                    (
+                        "Error".to_string(),
+                        message,
+                        binaryninjacore_sys::BNMessageBoxIcon::ErrorIcon,
+                    )
+                });
+                binaryninja::main_thread::execute_on_main_thread(move || {
+                    interaction::show_message_box(
+                        &outcome.0,
+                        &outcome.1,
+                        binaryninjacore_sys::BNMessageBoxButtonSet::OKButtonSet,
+                        outcome.2,
+                    );
+                });
             })
-            .unwrap_or_else(|error| {
-                let message = format!("Error during analysis: {}", error);
-                logger.log(BnLogLevel::ErrorLog, &message);
-                (
-                    "Error".to_string(),
-                    message,
-                    binaryninjacore_sys::BNMessageBoxIcon::ErrorIcon,
-                )
-            });
-            binaryninja::main_thread::execute_on_main_thread(move || {
-                interaction::show_message_box(
-                    &outcome.0,
-                    &outcome.1,
-                    binaryninjacore_sys::BNMessageBoxButtonSet::OKButtonSet,
-                    outcome.2,
-                );
-            });
-        });
+        {
+            interaction::show_message_box(
+                "Error",
+                &format!("Failed to start analysis thread: {err}"),
+                binaryninjacore_sys::BNMessageBoxButtonSet::OKButtonSet,
+                binaryninjacore_sys::BNMessageBoxIcon::ErrorIcon,
+            );
+        }
     }
 }
 
@@ -1009,5 +1061,47 @@ mod tests {
         assert_eq!(reader.metadata().num_row_groups(), 2);
         assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cyclomatic_complexity_ignores_out_of_graph_edges() {
+        assert_eq!(cyclomatic_complexity_for_graph(2, &[(0, 1), (1, 99)]), 1);
+        assert_eq!(
+            cyclomatic_complexity_for_graph(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]),
+            2
+        );
+    }
+
+    #[test]
+    fn decode_string_bytes_handles_utf8_utf16_utf32_and_nuls() {
+        assert_eq!(
+            decode_string_bytes(b"hello\0world", StringType::AsciiString, true),
+            "hello"
+        );
+        assert_eq!(
+            decode_string_bytes(b"A\0B\0\0\0C\0", StringType::Utf16String, true),
+            "AB"
+        );
+        assert_eq!(
+            decode_string_bytes(b"\0A\0B\0\0", StringType::Utf16String, false),
+            "AB"
+        );
+        let mut utf32 = Vec::new();
+        utf32.extend_from_slice(&('X' as u32).to_le_bytes());
+        utf32.extend_from_slice(&0x110000u32.to_le_bytes());
+        utf32.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_string_bytes(&utf32, StringType::Utf32String, true),
+            "X\u{fffd}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_file_name_preserves_non_utf8_lossily() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(OsStr::from_bytes(b"/tmp/bad\xff.bin"));
+        assert_eq!(get_file_name(path), "bad\u{fffd}.bin");
     }
 }
